@@ -3,12 +3,30 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+concurrency:
+  group: flatpak-repo-deploy
+  cancel-in-progress: false
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
     steps:
       - name: Stažení repozitáře
         uses: actions/checkout@v4
+      - name: Cache Flatpak runtime a SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/flatpak
+          key: dobiasovsky-flatpak-runtimes-25.08-v1
+      - name: Cache flatpak-builder modulů a stažených zdrojů
+        uses: actions/cache@v4
+        with:
+          path: |
+            .flatpak-builder/cache
+            .flatpak-builder/downloads
+            .flatpak-builder/git
+          key: dobiasovsky-flatpak-builder-${{ hashFiles('**/*.yaml') }}
+          restore-keys: |
+            dobiasovsky-flatpak-builder-
       - name: Instalace Flatpaku a závislostí
         run: |
           sudo apt-get update
@@ -38,6 +56,7 @@ jobs:
             fi
           done < <(find . -type f -name '*.yaml' \
             -not -path './.github/*' \
+            -not -path './.flatpak-builder/*' \
             -not -path './repo/*' \
             -not -path './build-dir/*' -print0)
           # Vygenerování AppStream katalogu pro Discover a GNOME Software
@@ -62,6 +81,7 @@ jobs:
             cp "$repo_file" ./repo/
           done < <(find . -type f -name '*.flatpakrepo' \
             -not -path './.github/*' \
+            -not -path './.flatpak-builder/*' \
             -not -path './repo/*' \
             -not -path './build-dir/*' -print0)
 
@@ -70,6 +90,7 @@ jobs:
             cp "$ref" ./repo/
           done < <(find . -type f -name '*.flatpakref' \
             -not -path './.github/*' \
+            -not -path './.flatpak-builder/*' \
             -not -path './repo/*' \
             -not -path './build-dir/*' -print0)
       - name: Nahrání do Cloudflare R2
