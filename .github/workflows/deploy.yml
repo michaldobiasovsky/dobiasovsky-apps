@@ -3,6 +3,12 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Přestavět všechny aplikace i beze změny manifestu"
+        required: false
+        type: boolean
+        default: false
 concurrency:
   group: flatpak-repo-deploy
   cancel-in-progress: false
@@ -12,6 +18,8 @@ jobs:
     steps:
       - name: Stažení repozitáře
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - name: Cache Flatpak runtime a SDK
         uses: actions/cache@v4
         with:
@@ -35,10 +43,45 @@ jobs:
       - name: Import GPG klíče
         run: |
           echo "${{ secrets.GPG_PRIVATE_KEY }}" | gpg --import --batch
-      - name: Build Flatpaks a generování AppStream metadat
+      - name: Stažení existujícího Flatpak repa z Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
         run: |
-          mkdir -p appstream-meta
+          mkdir -p repo
+          aws s3 sync s3://dobiasovsky-apps/ ./repo/ --endpoint-url "$ENDPOINT_URL"
+      - name: Build změněných Flatpaků a aktualizace repozitáře
+        env:
+          FORCE_REBUILD: ${{ inputs.force_rebuild == true }}
+        run: |
+          mkdir -p appstream-meta repo/.manifest-hashes
+          built_any=false
           while IFS= read -r -d '' manifest; do
+            app_id=$(grep -E '^(app-)?id:' "$manifest" | head -n1 | awk '{print $2}' | tr -d "'\"")
+            branch=$(grep -E '^(default-)?branch:' "$manifest" | head -n1 | awk '{print $2}' | tr -d "'\"")
+            branch="${branch:-master}"
+            manifest_hash=$(sha256sum "$manifest" | awk '{print $1}')
+            hash_file="repo/.manifest-hashes/${app_id}.sha256"
+            has_ref=false
+            if [ -f "repo/config" ] && ostree rev-parse --repo=repo "app/${app_id}/x86_64/${branch}" >/dev/null 2>&1; then
+              has_ref=true
+            fi
+
+            if [ "$FORCE_REBUILD" != "true" ] && [ "$has_ref" = "true" ]; then
+              if [ -f "$hash_file" ] && [ "$(cat "$hash_file")" = "$manifest_hash" ]; then
+                echo "Přeskakuji nezměněnou aplikaci: ${app_id}"
+                continue
+              fi
+              if [ ! -f "$hash_file" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1 && git diff --quiet HEAD~1 HEAD -- "$manifest"; then
+                echo "Ukládám výchozí hash bez přestavění pro: ${app_id}"
+                printf '%s\n' "$manifest_hash" > "$hash_file"
+                continue
+              fi
+            fi
+
+            echo "Stavím aplikaci: ${app_id} (${manifest})"
             flatpak-builder \
               --user \
               --install-deps-from=flathub \
@@ -47,6 +90,9 @@ jobs:
               --gpg-sign="${{ secrets.GPG_KEY_ID }}" \
               build-dir \
               "$manifest"
+            printf '%s\n' "$manifest_hash" > "$hash_file"
+            built_any=true
+
             # Extrakce metainfo souborů pro AppStream katalog
             if [ -d "build-dir/share/metainfo" ]; then
               cp -r build-dir/share/metainfo/* appstream-meta/ 2>/dev/null || true
@@ -59,6 +105,7 @@ jobs:
             -not -path './.flatpak-builder/*' \
             -not -path './repo/*' \
             -not -path './build-dir/*' -print0)
+
           # Vygenerování AppStream katalogu pro Discover a GNOME Software
           if [ -d "appstream-meta" ] && [ "$(ls -A appstream-meta)" ]; then
             appstream-compose \
@@ -67,13 +114,18 @@ jobs:
               --output-dir=./repo/appstream \
               appstream-meta
           fi
-          # Finální aktualizace repozitáře a jeho indexů
-          flatpak build-update-repo \
-            --generate-static-deltas \
-            --prune \
-            --prune-depth=3 \
-            --gpg-sign="${{ secrets.GPG_KEY_ID }}" \
-            repo
+
+          # Aktualizace indexů a static delt jen když se některá aplikace přestavěla
+          if [ "$built_any" = "true" ]; then
+            flatpak build-update-repo \
+              --generate-static-deltas \
+              --prune \
+              --prune-depth=3 \
+              --gpg-sign="${{ secrets.GPG_KEY_ID }}" \
+              repo
+          else
+            echo "Žádný manifest se nezměnil, OSTree repo zůstává beze změny."
+          fi
       - name: Připravení flatpakrepo a flatpakref souborů
         run: |
           # Zkopíruje všechny .flatpakrepo soubory z repozitáře do výsledného repa
